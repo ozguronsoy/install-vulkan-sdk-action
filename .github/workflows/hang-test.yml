@@ -1,0 +1,97 @@
+name: Hang test
+
+on:
+  push:
+    branches: [hang-test]
+
+permissions:
+  contents: read
+  actions: read # lets the report job read the job logs
+
+jobs:
+  test:
+    name: ${{ matrix.version }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-26]
+        version: [before, after]
+    steps:
+      - name: Before the fix
+        if: matrix.version == 'before'
+        uses: jakoch/install-vulkan-sdk-action@v1.8.3
+        with:
+          github_token: ${{ github.token }}
+          cache: false
+          install_lavapipe: true
+
+      - name: After the fix
+        if: matrix.version == 'after'
+        uses: ozguronsoy/install-vulkan-sdk-action@fix-hang-after-done
+        with:
+          github_token: ${{ github.token }}
+          cache: false
+          install_lavapipe: true
+
+      # The report job uses this step's first log line as the end time.
+      - name: Mark end of install
+        shell: bash
+        run: echo "VULKAN_SDK=$VULKAN_SDK"
+
+  report:
+    name: Report
+    needs: test
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Measure the gap after "Done"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        shell: bash
+        run: |
+          cat > gap.py <<'PY'
+          import re, sys
+          from datetime import datetime
+
+          def stamp(line):
+              m = re.match(r"\ufeff?(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6})\d*Z ", line)
+              return datetime.fromisoformat(m.group(1)) if m else None
+
+          done = None
+          for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+              t = stamp(line)
+              if t is None:
+                  continue
+              if done:
+                  print(f"{(t - done).total_seconds():.1f} s")
+                  break
+              if line.rstrip().endswith("✅ Done."):
+                  done = t
+          else:
+              print("not found")
+          PY
+
+          {
+            echo "| Job | Result | Gap after Done |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name | contains(" / ")) | [.id, .conclusion, .name] | @tsv' |
+          sort -t $'\t' -k3 > jobs.tsv
+
+          while IFS=$'\t' read -r id conclusion name; do
+            if gh api "repos/$GH_REPO/actions/jobs/$id/logs" > job.log; then
+              gap=$(python3 gap.py job.log)
+            else
+              gap="log unavailable"
+            fi
+            echo "| $name | $conclusion | $gap |" >> "$GITHUB_STEP_SUMMARY"
+          done < jobs.tsv
+
+          cat "$GITHUB_STEP_SUMMARY"
