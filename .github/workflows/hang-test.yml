@@ -77,21 +77,34 @@ jobs:
           PY
 
           {
-            echo "| Job | Result | Gap after Done |"
-            echo "|---|---|---|"
+            echo "| Job | Result | Install step | Gap after Done |"
+            echo "|---|---|---|---|"
           } >> "$GITHUB_STEP_SUMMARY"
 
+          # Step times come from the jobs API, so they work without the logs.
           gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
-            --jq '.jobs[] | select(.name | contains(" / ")) | [.id, .conclusion, .name] | @tsv' |
+            --jq '.jobs[] | select(.name | contains(" / ")) | . as $j
+              | ([.steps[] | select((.name | test("^(Before|After) the fix")) and .conclusion != "skipped")][0]) as $s
+              | [$j.id, $j.conclusion, $j.name, ($s.started_at // "-"), ($s.completed_at // "-")] | @tsv' |
           sort -t $'\t' -k3 > jobs.tsv
 
-          while IFS=$'\t' read -r id conclusion name; do
-            if gh api "repos/$GH_REPO/actions/jobs/$id/logs" > job.log; then
-              gap=$(python3 gap.py job.log)
-            else
-              gap="log unavailable"
+          while IFS=$'\t' read -r id conclusion name start end; do
+            step="unknown"
+            if [ "$start" != "-" ] && [ "$end" != "-" ]; then
+              step="$(( $(date -d "$end" +%s) - $(date -d "$start" +%s) )) s"
             fi
-            echo "| $name | $conclusion | $gap |" >> "$GITHUB_STEP_SUMMARY"
+
+            gap="log unavailable"
+            for attempt in 1 2 3; do
+              if gh api "repos/$GH_REPO/actions/jobs/$id/logs" > job.log; then
+                gap=$(python3 gap.py job.log)
+                break
+              fi
+              echo "Log download failed for $name (attempt $attempt):"
+              head -c 500 job.log; echo
+              sleep 5
+            done
+            echo "| $name | $conclusion | $step | $gap |" >> "$GITHUB_STEP_SUMMARY"
           done < jobs.tsv
 
           cat "$GITHUB_STEP_SUMMARY"
