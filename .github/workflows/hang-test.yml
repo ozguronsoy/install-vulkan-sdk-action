@@ -6,7 +6,6 @@ on:
 
 permissions:
   contents: read
-  actions: read # lets the report job read the job logs
 
 jobs:
   test:
@@ -18,27 +17,73 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         version: [before, after]
+        include:
+          - version: before
+            repository: jakoch/install-vulkan-sdk-action
+            ref: v1.8.3
+          - version: after
+            repository: ozguronsoy/install-vulkan-sdk-action
+            ref: fix-hang-after-done
     steps:
-      - name: Before the fix
-        if: matrix.version == 'before'
-        uses: jakoch/install-vulkan-sdk-action@v1.8.3
+      - name: Checkout the action
+        uses: actions/checkout@v7
         with:
-          github_token: ${{ github.token }}
-          cache: false
-          install_lavapipe: true
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
+          path: action
 
-      - name: After the fix
-        if: matrix.version == 'after'
-        uses: ozguronsoy/install-vulkan-sdk-action@fix-hang-after-done
+      - name: Setup Node.js v24
+        uses: actions/setup-node@v7
         with:
-          github_token: ${{ github.token }}
-          cache: false
-          install_lavapipe: true
+          node-version: '24'
 
-      # The report job uses this step's first log line as the end time.
-      - name: Mark end of install
+      # Runs dist/index.js directly instead of through `uses:`, so that the time
+      # between "Done" and the process exit can be measured without the job logs.
+      - name: Install and measure
         shell: bash
-        run: echo "VULKAN_SDK=$VULKAN_SDK"
+        env:
+          INPUT_GITHUB_TOKEN: ${{ github.token }}
+          INPUT_CACHE: 'false'
+          INPUT_INSTALL_LAVAPIPE: 'true'
+          JOB_LABEL: ${{ matrix.version }} / ${{ matrix.os }}
+        run: |
+          cat > measure.cjs <<'JS'
+          const { spawn } = require('node:child_process')
+          const { writeFileSync } = require('node:fs')
+          const readline = require('node:readline')
+
+          const start = performance.now()
+          let done
+          const child = spawn(process.execPath, ['action/dist/index.js'], {
+            stdio: ['ignore', 'pipe', 'inherit']
+          })
+
+          readline.createInterface({ input: child.stdout }).on('line', (line) => {
+            if (line.trimEnd().endsWith('✅ Done.')) done = performance.now()
+            console.log(line)
+          })
+
+          let exit
+          child.on('exit', () => { exit = performance.now() })
+          // "close" fires after all output has been read.
+          child.on('close', (code) => {
+            const seconds = (ms) => `${(ms / 1000).toFixed(1)} s`
+            const result = code === 0 ? 'success' : `failure (${code})`
+            const gap = done === undefined ? 'not found' : seconds(Math.max(0, exit - done))
+            const row = `| ${process.env.JOB_LABEL} | ${result} | ${seconds(exit - start)} | ${gap} |`
+            console.log(row)
+            writeFileSync('row.md', `${row}\n`)
+            process.exitCode = code ?? 1
+          })
+          JS
+          node measure.cjs
+
+      - name: Upload the result
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: result-${{ matrix.version }}-${{ matrix.os }}
+          path: row.md
 
   report:
     name: Report
@@ -46,65 +91,17 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     steps:
-      - name: Measure the gap after "Done"
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
+      - name: Download the results
+        uses: actions/download-artifact@v8
+        with:
+          pattern: result-*
+          path: results
+
+      - name: Write the summary
         shell: bash
         run: |
-          cat > gap.py <<'PY'
-          import re, sys
-          from datetime import datetime
-
-          def stamp(line):
-              m = re.match(r"\ufeff?(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6})\d*Z ", line)
-              return datetime.fromisoformat(m.group(1)) if m else None
-
-          done = None
-          for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
-              t = stamp(line)
-              if t is None:
-                  continue
-              if done:
-                  print(f"{(t - done).total_seconds():.1f} s")
-                  break
-              if line.rstrip().endswith("✅ Done."):
-                  done = t
-          else:
-              print("not found")
-          PY
-
           {
-            echo "| Job | Result | Install step | Gap after Done |"
+            echo "| Job | Result | Total time | Gap after Done |"
             echo "|---|---|---|---|"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          # Step times come from the jobs API, so they work without the logs.
-          gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
-            --jq '.jobs[] | select(.name | contains(" / ")) | . as $j
-              | ([.steps[] | select((.name | test("^(Before|After) the fix")) and .conclusion != "skipped")][0]) as $s
-              | [$j.id, $j.conclusion, $j.name, ($s.started_at // "-"), ($s.completed_at // "-")] | @tsv' |
-          sort -t $'\t' -k3 > jobs.tsv
-
-          while IFS=$'\t' read -r id conclusion name start end; do
-            step="unknown"
-            if [ "$start" != "-" ] && [ "$end" != "-" ]; then
-              step="$(( $(date -d "$end" +%s) - $(date -d "$start" +%s) )) s"
-            fi
-
-            gap="log unavailable"
-            for attempt in 1 2 3; do
-              if gh api "repos/$GH_REPO/actions/jobs/$id/logs" > job.log; then
-                gap=$(python3 gap.py job.log)
-                break
-              fi
-              echo "Log download failed for $name (attempt $attempt):"
-              head -c 500 job.log; echo
-              sleep 5
-            done
-            echo "| $name | $conclusion | $step | $gap |" >> "$GITHUB_STEP_SUMMARY"
-          done < jobs.tsv
-
-          cat "$GITHUB_STEP_SUMMARY"
+            cat results/*/row.md | sort
+          } | tee -a "$GITHUB_STEP_SUMMARY"
